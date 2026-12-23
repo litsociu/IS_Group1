@@ -99,28 +99,38 @@ function handle_(req) {
       case 'verify_email': return locked_(function () { return useToken_(req.code, 'VERIFY_EMAIL'); });
       case 'request_reset': return locked_(function () { return requestReset_(req.login); });
     }
-    if(['cmd','bulk','logout','change_password','request_email_change','issue_activation'].indexOf(req.action)>=0){
+    if(['cmd','logout','change_password','request_email_change','issue_activation'].indexOf(req.action)>=0){
       return locked_(function(){
         var ses=session_(req.token);checkAccessStamp_(ses,req);
         switch(req.action){
-          case 'cmd': return runCmd_(ses,req.name,req.params||{});
+          case 'cmd': var rr=runCmd_(ses,req.name,req.params||{});
+            if(rr.ok&&!rr.replay&&req.pull&&req.pull.allow){
+              var want={};rr.touched.concat(['AUDIT_EVENT','DOCUMENT'],req.pull.extra||[]).forEach(function(t){if(req.pull.allow.indexOf(t)>=0)want[t]=1});
+              try{BAL=null;rr.pack=bulkPack_(ses,Object.keys(want))}catch(e){console.error(String(e))}
+            }
+            return rr;
           case 'logout':return logout_(ses);
           case 'change_password':return changePassword_(ses,req.old_password,req.password);
           case 'request_email_change':return requestEmailChange_(ses,req.new_email,req.reason);
           case 'issue_activation':return issueActivation_(ses,req.user_id);
         }
-        var warn=false;
-        try{expireAndPublish_()}catch(e){console.error(String(e));RC={};warn=true}
-        TOUCH={};PENDING=[];BAL=null;
-        var bk=bulk_(ses,req.tables);
-        if(warn)bk.holdWarning=true;
-        if(ses.role==='NS'){try{bk.available=publicAvailability_()}catch(e){bk.errors.STOCK_MOVE=String(e.message)}}
-        if(ses.role==='NS'||ses.role==='QLK'){
-          try{var balances=branchBalances_();bk.branchFree={};Object.keys(balances).forEach(function(k){if(ses.role==='QLK'||ses.scope.indexOf(Number(k.split('|')[0]))>=0)bk.branchFree[k]=balances[k]})}
-          catch(e){bk.branchWarning=true;console.error(String(e))}
-        }
-        bk.now=now_();bk.cursor=changes_(null).now;return bk;
       });
+    }
+    if(req.action==='bulk'){
+      var ses=session_(req.token);checkAccessStamp_(ses,req);
+      var warn=false,cache=CacheService.getScriptCache();
+      if(!cache.get('hold_chk')){
+        var lk=LockService.getScriptLock();
+        if(lk.tryLock(1500)){
+          try{RC={};PENDING=[];TOUCH={};BAL=null;expireAndPublish_();cache.put('hold_chk','1',60)}
+          catch(e){console.error(String(e));warn=true}
+          finally{PENDING=[];try{SpreadsheetApp.flush()}finally{lk.releaseLock()}}
+        }
+      }
+      RC={};TOUCH={};PENDING=[];BAL=null;
+      var bk=bulkPack_(ses,req.tables);
+      if(warn)bk.holdWarning=true;
+      return bk;
     }
     var ses=session_(req.token);checkAccessStamp_(ses,req);
     switch (req.action) {
@@ -137,6 +147,16 @@ function handle_(req) {
   }
 }
 
+function bulkPack_(ses,tables){
+  var cur=changes_(null).now;
+  var bk=bulk_(ses,tables);
+  if(ses.role==='NS'){try{bk.available=publicAvailability_()}catch(e){bk.errors.STOCK_MOVE=String(e.message)}}
+  if(ses.role==='NS'||ses.role==='QLK'){
+    try{var balances=branchBalances_();bk.branchFree={};Object.keys(balances).forEach(function(k){if(ses.role==='QLK'||ses.scope.indexOf(Number(k.split('|')[0]))>=0)bk.branchFree[k]=balances[k]})}
+    catch(e){bk.branchWarning=true;console.error(String(e))}
+  }
+  bk.now=now_();bk.cursor=cur;return bk;
+}
 function locked_(fn) {
   var lock = LockService.getScriptLock();
   if (!lock.tryLock(30000)) throw new Error('Hệ thống đang bận, vui lòng thử lại');
@@ -395,6 +415,13 @@ function sysInsert_(t, row) {
   var sc = schema_(t);
   if (sc.pk.length === 1 && (row[sc.pk[0]] == null || row[sc.pk[0]] === '') && !isFkCol_(t, sc.pk[0])) row[sc.pk[0]] = nextId_(t, sc.pk[0]);
   var r = validate_(t, row, null);
+  if (WB) {
+    var w = WB[t] || (WB[t] = { base: sheet_(t).getLastRow() + 1, rs: [], done: false });
+    r.__i = w.base + w.rs.length; w.rs.push(r); rows_(t).push(r);
+    TOUCH[t] = 1;
+    if (TXU) TXU.push(function () { if (w.done) sheet_(t).deleteRow(r.__i); else w.rs.splice(w.rs.indexOf(r), 1); var a0 = rows_(t); a0.splice(a0.indexOf(r), 1); });
+    return r;
+  }
   var h = header_(t), vals = h.map(function (c) { return r[c] == null ? '' : r[c]; });
   var sh = sheet_(t), i = sh.getLastRow() + 1, rg = sh.getRange(i, 1, 1, h.length);
   rg.setNumberFormats([vals.map(function (v) { return typeof v === 'string' ? '@' : '0.######'; })]).setValues([vals]);
@@ -402,6 +429,33 @@ function sysInsert_(t, row) {
   TOUCH[t] = 1;
   if (TXU) TXU.push(function () { sheet_(t).deleteRow(i); var a = rows_(t); a.splice(a.indexOf(r), 1); });
   return r;
+}
+var WB = null;
+function wbFlush_() {
+  var B = WB; WB = null; if (!B) return;
+  if (B.__u) wbUpd_(B.__u);
+  Object.keys(B).forEach(function (t) {
+    if (t === '__u') return;
+    var w = B[t]; if (!w.rs.length) { w.done = true; return; }
+    var h = header_(t), vals = w.rs.map(function (r) { return h.map(function (c) { return r[c] == null ? '' : r[c]; }); });
+    sheet_(t).getRange(w.base, 1, vals.length, h.length).setNumberFormats(vals.map(function (v) { return v.map(function (x) { return typeof x === 'string' ? '@' : '0.######'; }); })).setValues(vals);
+    w.done = true;
+  });
+}
+function sysInsertMany_(t, rows) {
+  if (WB || rows.length < 2) return rows.map(function (r) { return sysInsert_(t, r); });
+  var sc = schema_(t), h = header_(t), auto = sc.pk.length === 1 && !isFkCol_(t, sc.pk[0]), id = auto ? nextId_(t, sc.pk[0]) : 0;
+  var rs = rows.map(function (row) {
+    if (auto && (row[sc.pk[0]] == null || row[sc.pk[0]] === '')) row[sc.pk[0]] = id++;
+    return validate_(t, row, null);
+  });
+  var vals = rs.map(function (r) { return h.map(function (c) { return r[c] == null ? '' : r[c]; }); });
+  var sh = sheet_(t), i = sh.getLastRow() + 1;
+  sh.getRange(i, 1, vals.length, h.length).setNumberFormats(vals.map(function (v) { return v.map(function (x) { return typeof x === 'string' ? '@' : '0.######'; }); })).setValues(vals);
+  var a = rows_(t); rs.forEach(function (r, k) { r.__i = i + k; a.push(r); });
+  TOUCH[t] = 1;
+  if (TXU) TXU.push(function () { for (var k = rs.length - 1; k >= 0; k--) sheet_(t).deleteRow(i + k); var b = rows_(t); rs.forEach(function (r) { b.splice(b.indexOf(r), 1); }); });
+  return rs;
 }
 function sysUpdate_(t, f, ch) {
   var merged = {}; for (var c in f.row) if (c !== '__i') merged[c] = f.row[c]; for (var k in ch) merged[k] = ch[k];
@@ -415,12 +469,35 @@ function sysUpdate_(t, f, ch) {
   return f.row;
 }
 function writeCells_(t, i, ch) {
-  var h = header_(t), sh = sheet_(t);
-  for (var k in ch) {
-    var c = h.indexOf(k); if (c < 0) continue;
-    var v = ch[k] == null ? '' : ch[k];
-    sh.getRange(i, c + 1).setNumberFormat(typeof v === 'string' ? '@' : '0.######').setValue(v);
+  var h = header_(t), cm = {};
+  for (var k in ch) { var c = h.indexOf(k); if (c >= 0) cm[c] = ch[k] == null ? '' : ch[k]; }
+  if (WB) {
+    if (WB[t] && !WB[t].done && i >= WB[t].base) return;
+    var U = WB.__u || (WB.__u = {}), ut = U[t] || (U[t] = {}), ur = ut[i] || (ut[i] = {});
+    for (var c1 in cm) ur[c1] = cm[c1];
+    return;
   }
+  writeRun_(t, i, cm);
+}
+function writeRun_(t, i, cm) {
+  var sh = sheet_(t), cs = Object.keys(cm).map(Number).sort(function (a, b) { return a - b; });
+  for (var x = 0; x < cs.length;) {
+    var y = x; while (y + 1 < cs.length && cs[y + 1] === cs[y] + 1) y++;
+    var vs = cs.slice(x, y + 1).map(function (c) { return cm[c]; });
+    sh.getRange(i, cs[x] + 1, 1, vs.length).setNumberFormats([vs.map(function (v) { return typeof v === 'string' ? '@' : '0.######'; })]).setValues([vs]);
+    x = y + 1;
+  }
+}
+function wbUpd_(U) {
+  Object.keys(U).forEach(function (t) {
+    var ut = U[t], rs = Object.keys(ut).map(Number); if (!rs.length) return;
+    var cs = []; rs.forEach(function (r) { Object.keys(ut[r]).forEach(function (c) { cs.push(Number(c)); }); });
+    var r0 = Math.min.apply(null, rs), r1 = Math.max.apply(null, rs), c0 = Math.min.apply(null, cs), c1 = Math.max.apply(null, cs);
+    if (rs.length < 2 || (r1 - r0 + 1) * (c1 - c0 + 1) > 20000) { rs.forEach(function (r) { writeRun_(t, r, ut[r]); }); return; }
+    var rg = sheet_(t).getRange(r0, c0 + 1, r1 - r0 + 1, c1 - c0 + 1), v = rg.getValues(), f = rg.getNumberFormats();
+    rs.forEach(function (r) { Object.keys(ut[r]).forEach(function (c) { var x = ut[r][c]; v[r - r0][c - c0] = x; f[r - r0][c - c0] = typeof x === 'string' ? '@' : '0.######'; }); });
+    rg.setNumberFormats(f).setValues(v);
+  });
 }
 
 function validate_(t, row, old) {
@@ -491,12 +568,12 @@ function header_(t) { return SCHEMA[t].cols.map(function (c) { return c[0]; }); 
 function rows_(t) {
   if (RC[t]) return RC[t];
   schema_(t);
-  var sh = sheet_(t), h = sh.getRange(1, 1, 1, sh.getLastColumn()).getValues()[0].map(String), n = sh.getLastRow() - 1;
+  var sh = sheet_(t), all = sh.getDataRange().getValues(), h = (all[0] || []).map(String);
   var exp = header_(t);
 
   if(t==='DELIVERY_LINE'&&exp[0]==='delivery_receipt__id'&&h[0]==='delivery_receipt_id')h[0]=exp[0];
   if (h.slice(0, exp.length).join('|') !== exp.join('|')) throw new Error('Dòng tiêu đề trang ' + t + ' không khớp ERD');
-  RC[t] = n < 1 ? [] : sh.getRange(2, 1, n, exp.length).getValues().map(function (v, i) {
+  RC[t] = all.length < 2 ? [] : all.slice(1).map(function (v, i) {
     var o = { __i: i + 2 }; exp.forEach(function (c, j) { o[c] = v[j] instanceof Date ? fmt_(v[j]) : (v[j] === '' ? null : v[j]); }); return o;
   });
   return RC[t];
@@ -528,15 +605,18 @@ function flushLogs_() {
   if (!p.length) return;
   var ss = getDatabase_(), lg = ss.getSheetByName(LOG_SHEET), ms = Date.now(), seq = 0;
   if (lg && lg.getLastRow() > 1) ms = Math.max(ms, Number(lg.getRange(lg.getLastRow(), 1).getValues()[0][0]) + 1);
+  var aud = [], lines = [];
   p.forEach(function (x) {
     if (x.kind === 'audit') {
       if (x.row.document_id != null && !find_('DOCUMENT', { document_id: x.row.document_id }, true)) x.row.document_id = null;
-      sysInsert_('AUDIT_EVENT', x.row);
-    } else {
-      if (!lg) { lg = ss.insertSheet(LOG_SHEET); lg.getRange(1, 1, 1, 5).setValues([['at_ms', 'table', 'action', 'key', 'by']]); lg.hideSheet(); }
-      lg.appendRow([ms + seq++, x.t, x.action, JSON.stringify(x.key), x.by]);
-    }
+      aud.push(x.row);
+    } else lines.push([ms + seq++, x.t, x.action, JSON.stringify(x.key), x.by]);
   });
+  if (aud.length) sysInsertMany_('AUDIT_EVENT', aud);
+  if (lines.length) {
+    if (!lg) { lg = ss.insertSheet(LOG_SHEET); lg.getRange(1, 1, 1, 5).setValues([['at_ms', 'table', 'action', 'key', 'by']]); lg.hideSheet(); }
+    lg.getRange(lg.getLastRow() + 1, 1, lines.length, 5).setValues(lines);
+  }
 }
 
 function newSecret_() { return Utilities.getUuid().replace(/-/g, '') + Utilities.getUuid().replace(/-/g, '').slice(0, 16); }

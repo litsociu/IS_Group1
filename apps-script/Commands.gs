@@ -15,11 +15,12 @@ function runCmd_(ses, name, p) {
   }
   BAL=null;expireAndPublish_();
   var released=Object.keys(TOUCH);
-  TOUCH={}; PENDING=[]; TXU = [];
+  TOUCH={}; PENDING=[]; TXU = []; WB = {};
   try {
     guardInput_(name,p,ses);
     BAL=null;
     var r = c.fn(ses, p) || {};
+    wbFlush_();
     var msg = r.msg || name;
     Object.keys(TOUCH).forEach(function (t) { PENDING.push({ kind: 'change', t: t, action: 'cmd', key: { cmd: name }, by: ses.user.login }); });
     audit_(ses.user.user_id, name, 'COMMAND', r.code || '', 'SUCCESS', null, { msg: msg }, r.docId);
@@ -30,6 +31,7 @@ function runCmd_(ses, name, p) {
     TXU = null;
     return { ok: true, result: r, touched: touched };
   } catch (err) {
+    WB = null;
     var u = TXU || []; TXU = null; PENDING = [];
     var bad = 0;
     u.reverse().forEach(function (f) { try { f(); } catch (e) { bad++; console.error('Hoàn tác lỗi: ' + e); } });
@@ -161,9 +163,10 @@ function expireHolds_(ses) {
 }
 
 function expireAndPublish_(){
-  TXU=[];
+  TXU=[];WB={};
   try{
     var n=expireHolds_({user:userByRole_('QLK'),role:'QLK',perms:[]});
+    wbFlush_();
     Object.keys(TOUCH).forEach(function(t){
       PENDING.push({kind:'change',t:t,action:'cmd',key:{cmd:'expire_holds'},by:'he-thong'});
     });
@@ -171,7 +174,7 @@ function expireAndPublish_(){
     if(TXU.length)SpreadsheetApp.flush();
     return {ok:true,requests:n};
   }catch(e){
-    PENDING=[];
+    PENDING=[];WB=null;
     var undo=TXU; TXU=null;
     undo.reverse().forEach(function(f){try{f()}catch(err){console.error('Hoàn tác hết hạn: '+err)}});
     throw e;
