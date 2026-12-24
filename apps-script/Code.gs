@@ -138,7 +138,10 @@ function handle_(req) {
       case 'list': return list_(ses, req);
       case 'get': var one = list_(ses, { table: req.table, where: req.key, limit: 1 }).rows[0];
         if (!one) throw new Error('Không tìm thấy hoặc không có quyền xem'); return { ok: true, row: one };
-      case 'changes': var ch=changes_(req.since);if(ses.role==='NS')ch.changes=ch.changes.map(x=>({at:x.at,table:x.table,action:x.action}));return ch;
+      case 'changes':
+        if(req.since!=null&&req.since!==''){var lastc=null;try{lastc=CacheService.getScriptCache().get('chg_last')}catch(e){}
+          if(lastc!==null&&Number(req.since)>=Number(lastc))return{ok:true,now:Number(req.since),changes:[]}}
+        var ch=changes_(req.since);if(ses.role==='NS')ch.changes=ch.changes.map(x=>({at:x.at,table:x.table,action:x.action}));return ch;
       case 'insert': case 'update': case 'batch': throw new Error('Chỉ cho phép ghi qua lệnh nghiệp vụ');
       default: throw new Error('action không hỗ trợ: ' + req.action);
     }
@@ -191,7 +194,9 @@ function login_(login, password) {
 
 function session_(token) {
   if (!token) throw new Error('Chưa đăng nhập');
-  var th=sha256_(token);
+  var th=sha256_(token), sc=CacheService.getScriptCache(), hit=null;
+  try{hit=sc.get('ses_'+th)}catch(e){}
+  if(hit){try{var o=JSON.parse(hit);if(o.exp>authNow_())return o.ses}catch(e){}}
   var f = find_('USER_SESSION', { token_hash: th }, true);
   if (!f || !f.row.expires_at || f.row.revoked_at || f.row.expires_at <= authNow_()) throw new Error('Phiên đã hết hạn, vui lòng đăng nhập lại');
   var u = find_('USER_ACCOUNT', { user_id: f.row.user_id }).row;
@@ -199,7 +204,7 @@ function session_(token) {
   var role = find_('ROLE', { role_id: u.role_id }).row;
   var ses = { user: out1_('USER_ACCOUNT', u), role: role.code, perms: perms_(u.role_id), scope: scope_(u.user_id), sessionKey: { user_session_id: f.row.user_session_id }, th: th };
   if(!f.row.last_seen_at || f.row.last_seen_at<fmt_(new Date(Date.now()-120000)))sheet_('USER_SESSION').getRange(f.row.__i, header_('USER_SESSION').indexOf('last_seen_at') + 1).setNumberFormat('@').setValue(authNow_());
-
+  try{sc.put('ses_'+th,JSON.stringify({ses:ses,exp:f.row.expires_at}),60)}catch(e){}
   return ses;
 }
 function dropSessions_(userId, exceptKey) {
@@ -616,6 +621,8 @@ function flushLogs_() {
   if (lines.length) {
     if (!lg) { lg = ss.insertSheet(LOG_SHEET); lg.getRange(1, 1, 1, 5).setValues([['at_ms', 'table', 'action', 'key', 'by']]); lg.hideSheet(); }
     lg.getRange(lg.getLastRow() + 1, 1, lines.length, 5).setValues(lines);
+    var cc = CacheService.getScriptCache();
+    try { cc.put('chg_last', String(lines[lines.length - 1][0]), 21600); } catch (e) { try { cc.remove('chg_last'); } catch (x) {} }
   }
 }
 
